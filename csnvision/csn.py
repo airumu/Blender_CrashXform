@@ -723,6 +723,7 @@ for i in range(MAX_CAMERAS):
             ("elev_switch", "elev_switch", ""),
             ("elev_trans", "elev_trans", ""),
             ("low_prio", "low_prio", ""),
+            ("remove_link", "remove_link", ""),
         ],
         default="-"
     )
