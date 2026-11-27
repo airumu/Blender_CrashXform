@@ -57,6 +57,7 @@ classes = [
     csn.CXF_PT_camera,
     csn.CXF_PT_tools,
     csn.CXF_OT_create_cam_instances,
+    csn.CXF_OT_autosplit_worlds,
     csn.CXF_PT_export_scenery,
     csn.CXF_OT_reassing_ids,
     csn.CXF_OT_migrate_legacy_props,

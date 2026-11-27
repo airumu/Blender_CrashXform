@@ -1,6 +1,11 @@
 import bpy
 import json
 import importlib
+import bmesh
+import math
+import numpy as np
+import struct
+import traceback
 from bpy.types import (
     Operator,
     Menu,
@@ -25,6 +30,132 @@ MAX_ARGS = 50
 MAX_VICTIMS = 1000
 MAX_CAMERAS = 5
 MAX_NEIGHBOURS = 16
+MAX_WORLD_VERTICES = 4095
+MAX_WORLD_TRIANGLES = 2047
+MAX_WORLD_QUADS = 2047
+MAX_WORLD_TEXREFS = 512
+MAX_WORLD_RANGE = 65000
+
+
+def _float32(value):
+    return struct.unpack("f", struct.pack("f", float(value)))[0]
+
+
+def _consumer_color(color):
+    if color is None:
+        return 0x808080
+
+    srgb_bytes = []
+    for component in color[:3]:
+        linear = _float32(np.round(np.float32(component), 3))
+        linear = min(1.0, max(0.0, linear))
+        if linear <= _float32(0.0031308):
+            srgb = _float32(linear * _float32(12.92))
+        else:
+            exponent = _float32(_float32(1.0) / _float32(2.4))
+            powered = _float32(math.pow(linear, exponent))
+            srgb = _float32(
+                _float32(_float32(1.055) * powered) - _float32(0.055)
+            )
+        srgb_bytes.append(int(round(_float32(srgb * _float32(255.0)))))
+
+    red, green, blue = srgb_bytes
+    return (blue << 16) | (green << 8) | red
+
+
+def _consumer_uv(uv):
+    u = _float32(np.round(np.float32(uv[0]), 3))
+    v = _float32(np.round(np.float32(uv[1]), 3))
+    v = _float32(1.0 - v)
+
+    while u < 0:
+        u = _float32(u + 1.0)
+    while u > 1:
+        u = _float32(u - 1.0)
+    while v < 0:
+        v = _float32(v + 1.0)
+    while v > 1:
+        v = _float32(v - 1.0)
+
+    return _float32(round(abs(u), 4)), _float32(round(abs(v), 4))
+
+
+def _texture_suffix_int(suffixes, position):
+    value = suffixes[position + 1:]
+    next_underscore = value.find("_")
+    if next_underscore > 0:
+        value = value[:next_underscore]
+    try:
+        return int(value)
+    except ValueError:
+        return 0
+
+
+# Mirrors TextureInfo.ParseTextureSuffixes with the C# default setting enabled.
+def _texture_material_info(material_name):
+    dot = material_name.rfind(".")
+    name = material_name[:dot] if dot != -1 else material_name
+    underscore = name.find("_")
+    cols = rows = 1
+    speed = delay = 0
+
+    if underscore == -1:
+        return name, cols, rows, delay, speed
+
+    suffixes = name[underscore:]
+    first_valid_suffix = -1
+    q_position = suffixes.find("q")
+    if q_position >= 0 and q_position + 1 < len(suffixes):
+        first_valid_suffix = q_position - 1
+    m_position = suffixes.find("m")
+    if m_position >= 0 and m_position + 1 < len(suffixes):
+        first_valid_suffix = m_position - 1
+    s_position = suffixes.find("s")
+    if s_position >= 0:
+        first_valid_suffix = s_position - 1
+        speed = _texture_suffix_int(suffixes, s_position)
+    d_position = suffixes.find("d")
+    if d_position >= 0:
+        first_valid_suffix = d_position - 1
+        delay = _texture_suffix_int(suffixes, d_position)
+    a_position = suffixes.find("a")
+    if a_position >= 0:
+        first_valid_suffix = a_position - 1
+        animation = suffixes[a_position + 1:]
+        next_underscore = animation.find("_")
+        if next_underscore > 0:
+            animation = animation[:next_underscore]
+        x_position = animation.find("x")
+        if x_position == -1:
+            x_position = animation.find("X")
+        if x_position > 0:
+            try:
+                parsed_cols = int(animation[:x_position])
+                parsed_rows = int(animation[x_position + 1:])
+            except ValueError:
+                pass
+            else:
+                cols, rows = parsed_cols, parsed_rows
+
+    if first_valid_suffix != -1:
+        name = name[:underscore + first_valid_suffix]
+    return name, cols, rows, delay, speed
+
+
+def _texture_reference_key(material_name, uvs):
+    # BuildRenderMesh keys per world by material instance and scaled face UVs.
+    # A new key adds cols * rows WorldTexInfo entries.
+    material_id, cols, rows, delay, speed = _texture_material_info(material_name)
+    scaled_uvs = []
+    for uv in uvs:
+        u = _float32(np.round(np.float32(uv[0]), 3))
+        v = _float32(np.round(np.float32(uv[1]), 3))
+        scaled_u = _float32(cols * u)
+        scaled_v = _float32(rows * v)
+        flipped_v = _float32(1.0 - scaled_v)
+        scaled_uvs.append((struct.pack("f", scaled_u), struct.pack("f", flipped_v)))
+    return (material_id, delay, speed, tuple(scaled_uvs)), max(0, cols * rows)
+
 
 def make_prop_hex_getter(field, mask=0xFFFFFFFF):
     def getter(self):
@@ -1376,7 +1507,8 @@ class CXF_PT_tools(Panel):
 
         layout.operator(CXF_OT_reassing_ids.bl_idname, text="Reassign Entity IDs")
         layout.operator(CXF_OT_migrate_legacy_props.bl_idname, text="Migrate Legacy Props")
-        layout.operator("csn.create_cam_instances", text="Create Cam Instances")
+        layout.operator(CXF_OT_create_cam_instances.bl_idname, text="Create Cam Instances")
+        layout.operator(CXF_OT_autosplit_worlds.bl_idname, text="Smart-Split Selected World")
 
 class CXF_PT_export_scenery(Panel):
     bl_label = "Export"
@@ -1539,7 +1671,7 @@ class CXF_OT_migrate_legacy_props(Operator):
                     migrated_objects += 1
             except Exception as e:
                 failed_objects += 1
-                print(f"[CSNvision] Legacy migration failed for '{obj.name}': {e}")
+                print(f"[csn] Legacy migration failed for '{obj.name}': {e}")
 
         if migrated_objects:
             self.report({'INFO'}, f"Migrated legacy data on {migrated_objects} object(s)")
@@ -2233,3 +2365,592 @@ class CXF_OT_create_cam_instances(Operator):
         else:
             self.report({'INFO'}, "No cameras needed updating")
             return {'CANCELLED'}
+
+
+def _add_world_texture_reference(references, primitive):
+    reference = primitive["texture_reference"]
+    if reference is None:
+        return 0
+
+    face_index = primitive["face_index"]
+    frame_count = primitive["texture_frames"]
+    previous = references.get(reference)
+    if previous is not None and previous[0] <= face_index:
+        return 0
+
+    references[reference] = (face_index, frame_count)
+    return frame_count - (previous[1] if previous is not None else 0)
+
+
+def _world_split_metrics(primitives):
+    render_vertices = set()
+    triangles = 0
+    quads = 0
+    texture_references = {}
+    texture_reference_count = 0
+
+    for primitive in primitives:
+        render_vertices.update(primitive["render_vertices"])
+        texture_reference_count += _add_world_texture_reference(
+            texture_references,
+            primitive,
+        )
+        if primitive["face_type"] == 3:
+            triangles += 1
+        elif primitive["face_type"] == 4:
+            quads += 1
+
+    return {
+        "vertices": len(render_vertices),
+        "triangles": triangles,
+        "quads": quads,
+        "texture_references": texture_reference_count,
+    }
+
+
+def _world_split_fits(primitives, vertex_positions):
+    metrics = _world_split_metrics(primitives)
+    vertices = {
+        vertex
+        for primitive in primitives
+        for vertex in primitive["vertices"]
+    }
+    extents = [
+        max(vertex_positions[vertex][axis] for vertex in vertices)
+        - min(vertex_positions[vertex][axis] for vertex in vertices)
+        if vertices else 0
+        for axis in range(3)
+    ]
+    return (
+        metrics["vertices"] <= MAX_WORLD_VERTICES
+        and metrics["triangles"] <= MAX_WORLD_TRIANGLES
+        and metrics["quads"] <= MAX_WORLD_QUADS
+        and metrics["texture_references"] <= MAX_WORLD_TEXREFS
+        and all(extent <= MAX_WORLD_RANGE for extent in extents)
+    )
+
+
+def _split_world_primitives(primitives, vertex_positions):
+    pending = [primitives]
+    partitions = []
+
+    while pending:
+        current = pending.pop()
+        if _world_split_fits(current, vertex_positions):
+            partitions.append(current)
+            continue
+
+        used_vertices = {
+            vertex
+            for primitive in current
+            for vertex in primitive["vertices"]
+        }
+        extents = []
+        for axis in range(3):
+            values = [vertex_positions[vertex][axis] for vertex in used_vertices]
+            extents.append(max(values) - min(values) if values else 0)
+        axis = max(range(3), key=lambda index: extents[index])
+
+        ordered = sorted(
+            current,
+            key=lambda primitive: (
+                primitive["center"][axis],
+                primitive["face_index"] if primitive["face_index"] is not None
+                else primitive["vertices"][0],
+            ),
+        )
+
+        source_vertices = set()
+        render_vertices = set()
+        minimums = [float("inf")] * 3
+        maximums = [float("-inf")] * 3
+        triangles = 0
+        quads = 0
+        texture_references = {}
+        texture_reference_count = 0
+        cut = 0
+        for index, primitive in enumerate(ordered, 1):
+            for vertex in primitive["vertices"]:
+                if vertex in source_vertices:
+                    continue
+                source_vertices.add(vertex)
+                for coordinate in range(3):
+                    value = vertex_positions[vertex][coordinate]
+                    minimums[coordinate] = min(minimums[coordinate], value)
+                    maximums[coordinate] = max(maximums[coordinate], value)
+            render_vertices.update(primitive["render_vertices"])
+            if primitive["face_type"] == 3:
+                triangles += 1
+            elif primitive["face_type"] == 4:
+                quads += 1
+            texture_reference_count += _add_world_texture_reference(
+                texture_references,
+                primitive,
+            )
+
+            if (
+                len(render_vertices) > MAX_WORLD_VERTICES
+                or triangles > MAX_WORLD_TRIANGLES
+                or quads > MAX_WORLD_QUADS
+                or any(
+                    maximums[coordinate] - minimums[coordinate] > MAX_WORLD_RANGE
+                    for coordinate in range(3)
+                )
+            ):
+                break
+            if texture_reference_count <= MAX_WORLD_TEXREFS:
+                cut = index
+
+        if cut == 0:
+            raise RuntimeError(
+                "A single mesh element exceeds one or more world limits, "
+                f"including the {MAX_WORLD_RANGE}-unit axis extent"
+            )
+
+        pending.append(ordered[cut:])
+        pending.append(ordered[:cut])
+
+    return partitions
+
+
+def _collect_world_split_data(obj, depsgraph, temporary_meshes):
+    primitives = []
+    vertex_positions = {}
+    invalid_coordinates = []
+
+    evaluated_obj = obj.evaluated_get(depsgraph)
+    evaluated_mesh = evaluated_obj.to_mesh(
+        preserve_all_data_layers=True,
+        depsgraph=depsgraph,
+    )
+    try:
+        mesh = evaluated_mesh.copy()
+    finally:
+        evaluated_obj.to_mesh_clear()
+
+    temporary_meshes.append(mesh)
+    mesh.transform(obj.matrix_world)
+
+    for vertex_index, vertex in enumerate(mesh.vertices):
+        coord = (
+            round(vertex.co.x * 400, 3),
+            round(vertex.co.y * -400, 3),
+            round(vertex.co.z * 400, 3),
+        )
+        vertex_positions[vertex_index] = coord
+        if any(not math.isfinite(value) for value in coord):
+            invalid_coordinates.append((obj.name, vertex_index))
+
+    color_attribute = next(
+        (
+            attribute for attribute in mesh.color_attributes
+            if attribute.data_type in {"FLOAT_COLOR", "BYTE_COLOR"}
+        ),
+        None,
+    )
+    uv_layer = mesh.uv_layers[0] if mesh.uv_layers else None
+    material_textures = {
+        index: (export_scenery.get_texture_name(material), material.name)
+        for index, material in enumerate(mesh.materials)
+        if material is not None
+    }
+    supported_vertices = set()
+
+    for polygon_index, polygon in enumerate(mesh.polygons):
+        face_type = len(polygon.vertices)
+        if face_type not in (3, 4):
+            continue
+
+        vertex_indices = tuple(polygon.vertices)
+        supported_vertices.update(vertex_indices)
+        corner_colors = []
+        if color_attribute is not None and color_attribute.domain == "CORNER":
+            corner_colors = [
+                color_attribute.data[index].color
+                for index in polygon.loop_indices
+            ]
+        elif color_attribute is not None and color_attribute.domain == "POINT":
+            corner_colors = [
+                color_attribute.data[index].color
+                for index in vertex_indices
+            ]
+
+        render_vertices = []
+        for corner_index, vertex_index in enumerate(vertex_indices):
+            color = _consumer_color(
+                corner_colors[corner_index] if corner_colors else None
+            )
+            uv = (
+                _consumer_uv(uv_layer.data[polygon.loop_indices[corner_index]].uv)
+                if uv_layer else (0.0, 0.0)
+            )
+            render_vertices.append((vertex_index, color, uv[0], uv[1]))
+
+        center = tuple(
+            sum(vertex_positions[index][axis] for index in vertex_indices)
+            / len(vertex_indices)
+            for axis in range(3)
+        )
+        texture_path, material_name = material_textures.get(
+            polygon.material_index,
+            (None, None),
+        )
+        texture_reference = None
+        texture_frames = 0
+        if texture_path and material_name is not None and uv_layer is not None:
+            uvs = [
+                uv_layer.data[loop_index].uv
+                for loop_index in polygon.loop_indices
+            ]
+            texture_reference, texture_frames = _texture_reference_key(
+                material_name,
+                uvs,
+            )
+        primitives.append({
+            "face_index": polygon_index,
+            "face_type": face_type,
+            "vertices": vertex_indices,
+            "render_vertices": tuple(render_vertices),
+            "texture_reference": texture_reference,
+            "texture_frames": texture_frames,
+            "center": center,
+        })
+
+    for vertex_index in range(len(mesh.vertices)):
+        if vertex_index in supported_vertices:
+            continue
+        primitives.append({
+            "face_index": None,
+            "face_type": 0,
+            "vertices": (vertex_index,),
+            "render_vertices": (),
+            "texture_reference": None,
+            "texture_frames": 0,
+            "center": vertex_positions[vertex_index],
+        })
+
+    return mesh, primitives, vertex_positions, invalid_coordinates
+
+
+def _world_split_loop_pairs(
+    source_mesh,
+    output_mesh,
+    output_vertex_indices,
+    output_face_indices,
+):
+    for output_face_index, source_face_index in enumerate(output_face_indices):
+        output_polygon = output_mesh.polygons[output_face_index]
+        source_polygon = source_mesh.polygons[source_face_index]
+        source_loop_by_vertex = {
+            source_mesh.loops[loop_index].vertex_index: loop_index
+            for loop_index in source_polygon.loop_indices
+        }
+        for output_loop_index in output_polygon.loop_indices:
+            source_vertex_index = output_vertex_indices[
+                output_mesh.loops[output_loop_index].vertex_index
+            ]
+            yield output_loop_index, source_loop_by_vertex[source_vertex_index]
+
+
+def _copy_world_color_attributes(
+    source_mesh,
+    output_mesh,
+    output_vertex_indices,
+    output_face_indices,
+):
+    source_attributes = list(source_mesh.color_attributes)
+    source_active = source_mesh.color_attributes.active_color
+
+    for output_attribute in list(output_mesh.color_attributes):
+        output_mesh.color_attributes.remove(output_attribute)
+
+    for source_attribute in source_attributes:
+        output_attribute = output_mesh.color_attributes.new(
+            name=source_attribute.name,
+            type=source_attribute.data_type,
+            domain=source_attribute.domain,
+        )
+        if source_attribute.domain in {"POINT", "FACE"}:
+            source_indices = (
+                output_vertex_indices
+                if source_attribute.domain == "POINT"
+                else output_face_indices
+            )
+            for output_index, source_index in enumerate(source_indices):
+                output_attribute.data[output_index].color = (
+                    source_attribute.data[source_index].color
+                )
+        elif source_attribute.domain == "CORNER":
+            for output_loop_index, source_loop_index in _world_split_loop_pairs(
+                source_mesh,
+                output_mesh,
+                output_vertex_indices,
+                output_face_indices,
+            ):
+                output_attribute.data[output_loop_index].color = (
+                    source_attribute.data[source_loop_index].color
+                )
+        elif source_attribute.domain == "EDGE":
+            source_edge_by_vertices = {
+                tuple(sorted(edge.vertices)): index
+                for index, edge in enumerate(source_mesh.edges)
+            }
+            for output_index, edge in enumerate(output_mesh.edges):
+                source_vertices = tuple(sorted(
+                    output_vertex_indices[vertex_index]
+                    for vertex_index in edge.vertices
+                ))
+                source_index = source_edge_by_vertices.get(source_vertices)
+                if source_index is not None:
+                    output_attribute.data[output_index].color = (
+                        source_attribute.data[source_index].color
+                    )
+
+    if source_active is not None:
+        output_mesh.color_attributes.active_color = (
+            output_mesh.color_attributes.get(source_active.name)
+        )
+
+
+def _copy_world_uv_layers(source_mesh, output_mesh, output_vertex_indices, output_face_indices):
+    source_layers = list(source_mesh.uv_layers)
+    source_active = source_mesh.uv_layers.active
+
+    for output_layer in list(output_mesh.uv_layers):
+        output_mesh.uv_layers.remove(output_layer)
+
+    for source_layer in source_layers:
+        output_layer = output_mesh.uv_layers.new(name=source_layer.name)
+        for output_loop_index, source_loop_index in _world_split_loop_pairs(
+            source_mesh,
+            output_mesh,
+            output_vertex_indices,
+            output_face_indices,
+        ):
+            output_layer.data[output_loop_index].uv = (
+                source_layer.data[source_loop_index].uv
+            )
+
+    if source_active is not None:
+        output_mesh.uv_layers.active = output_mesh.uv_layers.get(source_active.name)
+
+
+def _make_world_split_piece(source, source_mesh, keep_faces, keep_vertices, name):
+    bm = bmesh.new()
+    mesh = bpy.data.meshes.new(name)
+    obj = None
+    try:
+        bm.from_mesh(source_mesh)
+        bm.faces.ensure_lookup_table()
+        bm.faces.index_update()
+        bm.verts.ensure_lookup_table()
+        bm.verts.index_update()
+        source_face_indices = {face: face.index for face in bm.faces}
+        source_vertex_indices = {vertex: vertex.index for vertex in bm.verts}
+
+        bmesh.ops.delete(
+            bm,
+            geom=[face for face in bm.faces if face.index not in keep_faces],
+            context='FACES',
+        )
+        bmesh.ops.delete(
+            bm,
+            geom=[
+                vertex for vertex in bm.verts
+                if source_vertex_indices[vertex] not in keep_vertices
+            ],
+            context='VERTS',
+        )
+        bm.verts.ensure_lookup_table()
+        bm.verts.index_update()
+        output_face_indices = [
+            source_face_indices[face] for face in bm.faces
+        ]
+        output_vertex_indices = [
+            source_vertex_indices[vertex] for vertex in bm.verts
+        ]
+
+        bm.to_mesh(mesh)
+        _copy_world_uv_layers(
+            source_mesh,
+            mesh,
+            output_vertex_indices,
+            output_face_indices,
+        )
+        _copy_world_color_attributes(
+            source_mesh,
+            mesh,
+            output_vertex_indices,
+            output_face_indices,
+        )
+        mesh.materials.clear()
+        for material in source_mesh.materials:
+            mesh.materials.append(material)
+        for output_face_index, source_face_index in enumerate(output_face_indices):
+            mesh.polygons[output_face_index].material_index = (
+                source_mesh.polygons[source_face_index].material_index
+            )
+        mesh.update()
+
+        obj = bpy.data.objects.new(name, mesh)
+        for group in source.vertex_groups:
+            obj.vertex_groups.new(name=group.name)
+        for output_index, source_index in enumerate(output_vertex_indices):
+            for membership in source_mesh.vertices[source_index].groups:
+                group = obj.vertex_groups[membership.group]
+                group.add([output_index], membership.weight, 'REPLACE')
+
+        obj.world_props.texture_group = source.world_props.texture_group
+        obj.world_props.skybox = source.world_props.skybox
+        obj.world_props.fill = source.world_props.fill
+        return obj
+    except Exception:
+        if obj is not None:
+            bpy.data.objects.remove(obj, do_unlink=True)
+        if mesh.users == 0:
+            bpy.data.meshes.remove(mesh)
+        raise
+    finally:
+        bm.free()
+
+
+class CXF_OT_autosplit_worlds(Operator):
+    """Split the active world mesh to fit format bounds.
+    Considers physical dimensions and vertex, triangle, quad, and texref counts.
+    Only accepts meshes directly in the root 'worlds' collection"""
+    bl_idname = "csn.autosplit_worlds"
+    bl_label = "Smart-Split Selected World"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        worlds_collection = bpy.data.collections.get("worlds")
+        if worlds_collection is None:
+            print("[csn] Autosplit: missing 'worlds' collection")
+            self.report({'WARNING'}, "Collection 'worlds' not found")
+            return {'CANCELLED'}
+
+        source = context.active_object
+        if (
+            source is None
+            or source.name not in worlds_collection.objects
+            or not export_scenery.is_world(source)
+        ):
+            print("[csn] Autosplit: select a direct world mesh")
+            self.report({'WARNING'}, "Select a world mesh directly in 'worlds'")
+            return {'CANCELLED'}
+
+        source_objects = [source]
+        print(f"[csn] Autosplit: {source.name}")
+        depsgraph = context.evaluated_depsgraph_get()
+        prepared_objects = []
+        temporary_meshes = []
+        try:
+            for source in source_objects:
+                mesh, primitives, vertex_positions, invalid_coordinates = (
+                    _collect_world_split_data(source, depsgraph, temporary_meshes)
+                )
+                metrics = _world_split_metrics(primitives)
+                v, t, q, tx = (
+                    metrics['vertices'],
+                    metrics['triangles'],
+                    metrics['quads'],
+                    metrics['texture_references'],
+                )
+                print(f"[csn] {source.name}: rv={v}, t={t}, q={q}, texrefs={tx}")
+                if invalid_coordinates:
+                    sample = ", ".join(f"{name}v{index}" for name, index in invalid_coordinates[:5])
+                    error = f"{len(invalid_coordinates)} non-finite coords: {sample}"
+                    print(f"[csn] {source.name}: ERROR {error}")
+                    raise ValueError(error)
+                partitions = _split_world_primitives(primitives, vertex_positions)
+                if len(partitions) <= 1:
+                    continue
+                print(f"[csn] {source.name}: {len(partitions)} children planned")
+                for index, partition in enumerate(partitions):
+                    child = _world_split_metrics(partition)
+                    v, t, q, tx = (
+                        child['vertices'],
+                        child['triangles'],
+                        child['quads'],
+                        child['texture_references'],
+                    )
+                    print(f"[csn] {source.name}_{index}: rv={v}, t={t}, q={q}, texrefs={tx}")
+
+                object_names = [
+                    f"{source.name}_{index}"
+                    for index in range(len(partitions))
+                ]
+                conflicts = [name for name in object_names if bpy.data.objects.get(name)]
+                if conflicts:
+                    raise RuntimeError(
+                        "Cannot create split meshes because these object names "
+                        f"already exist: {', '.join(conflicts[:5])}"
+                    )
+
+                prepared_objects.append({
+                    "object": source,
+                    "mesh": mesh,
+                    "partitions": partitions,
+                })
+
+            if not prepared_objects:
+                print(f"[csn] {source.name}: already within limits")
+                self.report({'INFO'}, "Selected world mesh already fits the limits")
+                return {'CANCELLED'}
+
+            created_objects = []
+            removed_sources = []
+            try:
+                for entry in prepared_objects:
+                    source = entry["object"]
+                    for part_index, partition in enumerate(entry["partitions"]):
+                        keep_faces = {
+                            primitive["face_index"]
+                            for primitive in partition
+                            if primitive["face_index"] is not None
+                        }
+                        keep_vertices = {
+                            vertex
+                            for primitive in partition
+                            for vertex in primitive["vertices"]
+                        }
+                        child = _make_world_split_piece(
+                            source,
+                            entry["mesh"],
+                            keep_faces,
+                            keep_vertices,
+                            f"{source.name}_{part_index}",
+                        )
+                        created_objects.append(child)
+                        worlds_collection.objects.link(child)
+
+                for entry in prepared_objects:
+                    source = entry["object"]
+                    worlds_collection.objects.unlink(source)
+                    removed_sources.append(source)
+            except Exception:
+                for source in removed_sources:
+                    if source.name not in worlds_collection.objects:
+                        worlds_collection.objects.link(source)
+                for obj in created_objects:
+                    mesh = obj.data
+                    bpy.data.objects.remove(obj, do_unlink=True)
+                    if mesh and mesh.users == 0:
+                        bpy.data.meshes.remove(mesh)
+                raise
+
+            self.report(
+                {'INFO'},
+                f"Split selected world mesh into {len(created_objects)} child meshes",
+            )
+            print(f"[csn] Autosplit: created {len(created_objects)} children in 'worlds'")
+            return {'FINISHED'}
+        except Exception as exc:
+            print(f"[csn] Autosplit: ERROR {exc}")
+            print(traceback.format_exc())
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+        finally:
+            for mesh in temporary_meshes:
+                if mesh.users == 0:
+                    bpy.data.meshes.remove(mesh)

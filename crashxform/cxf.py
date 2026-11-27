@@ -319,6 +319,7 @@ class CXF_PT_info(Panel):
         layout = self.layout
         settings = context.scene.export_settings
 
+        layout.label(text=f"[csn branch]")
         layout.label(text=f"Version: {bpy.context.scene.export_version}")
         layout.separator()
         layout.operator(
