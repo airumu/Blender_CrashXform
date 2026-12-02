@@ -2197,7 +2197,7 @@ _APPLY_WRAPPERS = [
     ("music", "music_enabled,music_target"),
     ("wavy", "wavy_enabled,fxcontrol1_value,fxcontrol1_hex,fxcontrol2_value,fxcontrol2_hex"),
     ("fadefx", "fade_fx_enabled"),
-    ("glowfx", "glow_fx_enabled"),
+    ("glowfx", "glow_fx2_enabled"),
     ("bonus", "bonus"),
     ("consider2d", "consider_2D"),
     ("dark", "dark"),
