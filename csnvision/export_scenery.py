@@ -563,7 +563,7 @@ def get_collections(obj):
 
 # collection filters
 def is_entity(obj):
-    if obj.type != "MESH" and obj.type != "CURVE":
+    if obj.type != "MESH" and obj.type != "CURVE" and obj.type != "EMPTY":
         return False
     return "entities" in get_collections(obj)
 
