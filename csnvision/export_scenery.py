@@ -106,6 +106,16 @@ def export_mesh(obj, depsgraph, exp_type):
     # ==========================================
     faces = []
     skipped_count = 0
+    is_world_mesh = is_world(obj)
+    lod_mask = 0xF
+    lod_frag_id = ""
+    if is_world_mesh and hasattr(obj, "world_props"):
+        lod_mask = sum(
+            1 << i
+            for i in range(4)
+            if getattr(obj.world_props, f"LOD_{i}")
+        )
+        lod_frag_id = obj.world_props.lod_frag_id
 
     num_polys = len(mesh.polygons)
     num_loops = len(mesh.loops)
@@ -163,6 +173,10 @@ def export_mesh(obj, depsgraph, exp_type):
         verts = loop_vert_indices[poly_loops].tolist()
 
         face = {"verts": verts}
+        if is_world_mesh and lod_mask != 0xF:
+            face["lod"] = lod_mask
+        if is_world_mesh and lod_frag_id and len(lod_frag_id) > 0:
+            face["lod_fragid"] = lod_frag_id
 
         # Cached material & texture lookup
         mat_idx = int(poly_mat_indices[i])
@@ -200,7 +214,7 @@ def export_mesh(obj, depsgraph, exp_type):
         "faces": faces,
     }
 
-    if is_world(obj):
+    if is_world_mesh:
         texture_group = getattr(getattr(obj, "world_props", None), "texture_group", "")
         result["texture_group"] = texture_group
         if hasattr(obj, "world_props") and obj.world_props.skybox:

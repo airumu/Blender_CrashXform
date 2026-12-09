@@ -514,6 +514,12 @@ class PanelToggles(PropertyGroup):
     )
 
 
+def _update_lod_frag_id(self, context):
+    filtered = "".join(char for char in self.lod_frag_id if char.isalphanum())
+    if filtered != self.lod_frag_id:
+        self.lod_frag_id = filtered
+
+
 class WorldProps(PropertyGroup):
     skybox: BoolProperty(
         name="Skybox",
@@ -531,6 +537,34 @@ class WorldProps(PropertyGroup):
         name="Fill",
         description="Fill this collision shape",
         default = False
+    )
+
+    LOD_0: BoolProperty(
+        name="LOD 0",
+        default=True
+    )
+    LOD_1: BoolProperty(
+        name="LOD 1",
+        default=True
+    )
+    LOD_2: BoolProperty(
+        name="LOD 2",
+        default=True
+    )
+    LOD_3: BoolProperty(
+        name="LOD 3",
+        default=True
+    )
+    lod_frag_id: StringProperty(
+        name="LOD Frag ID",
+        default="",
+        update=_update_lod_frag_id,
+        description="Optional Fragment ID,\n"
+                    "if specified & when using mesh LODs rendering in Nvision,\n"
+                    "all the parts of the mesh with the same fragment ID are treated as a unit.\n"
+                    "Intended use is structures and things with transparency.\n"
+                    "Applies to all faces of the object, use with sub-collection grouping.\n"
+                    "Only alphanum chars allowed."                    
     )
 
 # Generation
@@ -1563,6 +1597,16 @@ class CXF_PT_world_properties(Panel):
         row = layout.row()
         row.enabled = is_coll
         row.prop(obj.world_props, "fill")
+
+        row = layout.row(align=True)
+        row.enabled = is_world
+        row.label(text="LOD:")
+        for i in range(4):
+            row.prop(obj.world_props, f"LOD_{i}", text=str(i))
+
+        row = layout.row()
+        row.enabled = is_world
+        row.prop(obj.world_props, "lod_frag_id")
 
 # Execute
 
@@ -2803,6 +2847,13 @@ def _make_world_split_piece(source, source_mesh, keep_faces, keep_vertices, name
         obj.world_props.texture_group = source.world_props.texture_group
         obj.world_props.skybox = source.world_props.skybox
         obj.world_props.fill = source.world_props.fill
+        obj.world_props.lod_frag_id = source.world_props.lod_frag_id
+        for i in range(4):
+            setattr(
+                obj.world_props,
+                f"LOD_{i}",
+                getattr(source.world_props, f"LOD_{i}"),
+            )
         return obj
     except Exception:
         if obj is not None:
