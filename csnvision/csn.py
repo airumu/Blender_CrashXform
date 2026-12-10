@@ -4,6 +4,7 @@ import importlib
 import bmesh
 import math
 import numpy as np
+import re
 import struct
 import traceback
 from bpy.types import (
@@ -1543,6 +1544,7 @@ class CXF_PT_tools(Panel):
         layout.operator(CXF_OT_migrate_legacy_props.bl_idname, text="Migrate Legacy Props")
         layout.operator(CXF_OT_create_cam_instances.bl_idname, text="Create Cam Instances")
         layout.operator(CXF_OT_autosplit_worlds.bl_idname, text="Smart-Split Selected World")
+        layout.operator(CXF_OT_copy_fragment.bl_idname, text="Copy Fragment")
 
 class CXF_PT_export_scenery(Panel):
     bl_label = "Export"
@@ -2863,6 +2865,96 @@ def _make_world_split_piece(source, source_mesh, keep_faces, keep_vertices, name
         raise
     finally:
         bm.free()
+
+
+def _next_fragment_id(fragment_id):
+    if not fragment_id:
+        return "fragment0"
+
+    match = re.search(r"(\d+)$", fragment_id)
+    if match is None:
+        return f"{fragment_id}1"
+
+    prefix = fragment_id[:match.start()]
+    return f"{prefix}{int(match.group(1)) + 1}"
+
+
+def _copy_world_object(source, fragment_id):
+    duplicate = source.copy()
+    duplicate_mesh = None
+    try:
+        duplicate_mesh = source.data.copy()
+        duplicate.data = duplicate_mesh
+        duplicate.world_props.texture_group = source.world_props.texture_group
+        duplicate.world_props.skybox = source.world_props.skybox
+        duplicate.world_props.fill = source.world_props.fill
+        duplicate.world_props.lod_frag_id = fragment_id
+        for i in range(4):
+            setattr(
+                duplicate.world_props,
+                f"LOD_{i}",
+                getattr(source.world_props, f"LOD_{i}"),
+            )
+
+        for collection in source.users_collection:
+            collection.objects.link(duplicate)
+        return duplicate
+    except Exception:
+        bpy.data.objects.remove(duplicate, do_unlink=True)
+        if duplicate_mesh is not None and duplicate_mesh.users == 0:
+            bpy.data.meshes.remove(duplicate_mesh)
+        raise
+
+
+class CXF_OT_copy_fragment(Operator):
+    """Copy selected world meshes and increment their shared fragment ID."""
+    bl_idname = "csn.copy_fragment"
+    bl_label = "Copy Fragment"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        selected_objects = list(context.selected_objects)
+        if not selected_objects:
+            self.report({'WARNING'}, "Select one or more world meshes")
+            return {'CANCELLED'}
+
+        if any(not export_scenery.is_world(obj) for obj in selected_objects):
+            self.report({'WARNING'}, "All selected objects must be world meshes")
+            return {'CANCELLED'}
+
+        fragment_ids = {
+            obj.world_props.lod_frag_id
+            for obj in selected_objects
+        }
+        if len(fragment_ids) != 1:
+            self.report(
+                {'WARNING'},
+                "All selected world meshes must have the same fragment ID",
+            )
+            return {'CANCELLED'}
+
+        fragment_id = _next_fragment_id(next(iter(fragment_ids)))
+        duplicates = []
+        try:
+            for source in selected_objects:
+                duplicate = _copy_world_object(source, fragment_id)
+                duplicates.append(duplicate)
+                source.select_set(False)
+                duplicate.select_set(True)
+            context.view_layer.objects.active = duplicates[-1]
+        except Exception:
+            for duplicate in duplicates:
+                duplicate_mesh = duplicate.data
+                bpy.data.objects.remove(duplicate, do_unlink=True)
+                if duplicate_mesh is not None and duplicate_mesh.users == 0:
+                    bpy.data.meshes.remove(duplicate_mesh)
+            raise
+
+        self.report(
+            {'INFO'},
+            f"Created {len(duplicates)} copies with fragment ID '{fragment_id}'",
+        )
+        return {'FINISHED'}
 
 
 class CXF_OT_autosplit_worlds(Operator):
