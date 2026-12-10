@@ -2879,6 +2879,16 @@ def _next_fragment_id(fragment_id):
     return f"{prefix}{int(match.group(1)) + 1}"
 
 
+def _unique_fragment_id(fragment_id):
+    existing_fragment_ids = {
+        obj.world_props.lod_frag_id
+        for obj in bpy.data.objects
+    }
+    while fragment_id in existing_fragment_ids:
+        fragment_id = _next_fragment_id(fragment_id)
+    return fragment_id
+
+
 def _copy_world_object(source, fragment_id):
     duplicate = source.copy()
     duplicate_mesh = None
@@ -2934,6 +2944,7 @@ class CXF_OT_copy_fragment(Operator):
             return {'CANCELLED'}
 
         fragment_id = _next_fragment_id(next(iter(fragment_ids)))
+        fragment_id = _unique_fragment_id(fragment_id)
         duplicates = []
         try:
             for source in selected_objects:
